@@ -232,12 +232,12 @@ class AliasCompatibilityTest < Minitest::Test
     name = "A\u0301OldJob"
     compare_sources(direct_job(name) + "#{name}.perform_async(1)", direct_job("NewJob", "id, other") + "#{name} = NewJob") do |_data, _code, dir, base|
       File.write(File.join(dir, ".jobcompat.yml"), "version: 1\nignore:\n  - rule: JC001\n    worker: #{name}\n    reason: rollout gated\n")
-      data, _, code = json_check(dir, base)
+      data, _, code = json_check(dir, base, "--config", ".jobcompat.yml")
       assert_equal 0, code
       assert_empty data["findings"]
       assert_equal name.codepoints, data["suppressions"].first["worker"].codepoints
       File.write(File.join(dir, ".jobcompat.yml"), "version: 1\nignore:\n  - rule: JC001\n    worker: ÁOldJob\n    reason: distinct identity\n")
-      data, _, code = json_check(dir, base)
+      data, _, code = json_check(dir, base, "--config", ".jobcompat.yml")
       assert_equal 1, code
       assert_equal [["JC001", name]], rules(data)
     end
@@ -251,7 +251,7 @@ class AliasCompatibilityTest < Minitest::Test
       assert_equal 3, failed["schema_version"]
       assert_equal "failed", failed["status"]
       File.write(File.join(dir, ".jobcompat.yml"), "version: 2\n")
-      failed, _, code = json_check(dir, base)
+      failed, _, code = json_check(dir, base, "--config", ".jobcompat.yml")
       assert_equal 2, code
       assert_equal 3, failed["schema_version"]
       assert_equal "config_error", failed["diagnostics"].first["category"]

@@ -65,7 +65,7 @@ class CheckCommandTest < Minitest::Test
       assert_equal ["JC005"], data["findings"].map { |finding| finding["rule_id"] }
       assert_equal %w[base head], data["findings"][0]["revisions"]
       File.write(File.join(dir, ".jobcompat.yml"), "version: 1\nignore:\n  - rule: JC005\n    worker: ExportJob\n    reason: rollout gated\n")
-      data, _, exit_code = json_check(dir, base)
+      data, _, exit_code = json_check(dir, base, "--config", ".jobcompat.yml")
       assert_equal 0, exit_code
       assert_empty data["findings"]
       assert_equal 1, data["summary"]["suppressed"]
@@ -205,7 +205,7 @@ class CheckCommandTest < Minitest::Test
       assert_equal 0, data["summary"]["suppressed"]
 
       File.write(File.join(dir, ".jobcompat.yml"), unicode_suppression(UNICODE_WORKER))
-      data, error, code = json_check(dir, base)
+      data, error, code = json_check(dir, base, "--config", ".jobcompat.yml")
       assert_equal 0, code, error
       assert_empty error
       assert_equal 3, data["schema_version"]
@@ -216,13 +216,13 @@ class CheckCommandTest < Minitest::Test
       assert_equal [{"rule_id" => "JC003", "worker" => UNICODE_WORKER, "reason" => "intentional migration", "finding_count" => 1}], data["suppressions"]
       assert_equal UNICODE_WORKER.codepoints, data["suppressions"][0]["worker"].codepoints
 
-      output, error, status = check(dir, base)
+      output, error, status = check(dir, base, "--config", ".jobcompat.yml")
       assert_equal 0, status.exitstatus, error
       assert_includes output, "Suppressed findings:\n  JC003 #{UNICODE_WORKER} (1): intentional migration\n"
       assert_match(/^Summary: 0 errors, .*, 1 suppressed$/, output)
 
-      json_runs = Array.new(2) { check(dir, base, "--format", "json").first }
-      text_runs = Array.new(2) { check(dir, base).first }
+      json_runs = Array.new(2) { check(dir, base, "--format", "json", "--config", ".jobcompat.yml").first }
+      text_runs = Array.new(2) { check(dir, base, "--config", ".jobcompat.yml").first }
       assert_equal json_runs[0].b, json_runs[1].b
       assert_equal text_runs[0].b, text_runs[1].b
       assert_equal output.b, text_runs[0].b
@@ -255,12 +255,12 @@ class CheckCommandTest < Minitest::Test
       base = commit(dir, "app/jobs/unicode_job.rb" => source)
       commit(dir, "app/jobs/unicode_job.rb" => source + client_push(qualified, "[1, 2]"))
       File.write(File.join(dir, ".jobcompat.yml"), unicode_suppression(UNICODE_WORKER))
-      data, error, code = json_check(dir, base)
+      data, error, code = json_check(dir, base, "--config", ".jobcompat.yml")
       assert_equal 1, code, error
       assert_equal [["JC003", qualified]], data["findings"].map { |item| [item["rule_id"], item["worker"]] }
       assert_equal 0, data["summary"]["suppressed"]
       File.write(File.join(dir, ".jobcompat.yml"), unicode_suppression(qualified))
-      data, error, code = json_check(dir, base)
+      data, error, code = json_check(dir, base, "--config", ".jobcompat.yml")
       assert_equal 0, code, error
       assert_empty data["findings"]
       assert_equal 1, data["summary"]["suppressed"]
@@ -279,13 +279,13 @@ class CheckCommandTest < Minitest::Test
         "version: 1\nignore:\n  - rule: JC003\n    worker: A\xFFJob\n    reason: x\n".b => /\AInvalid config: /
       }.each do |config, message|
         File.binwrite(File.join(dir, ".jobcompat.yml"), config)
-        data, error, code = json_check(dir, base)
+        data, error, code = json_check(dir, base, "--config", ".jobcompat.yml")
         assert_equal 2, code, config.inspect
         assert_empty error
         assert_equal "failed", data["status"]
         assert_equal [["config_error"]], data["diagnostics"].map { |item| [item["category"]] }
         message.is_a?(Regexp) ? assert_match(message, data["diagnostics"][0]["message"]) : assert_equal(message, data["diagnostics"][0]["message"])
-        output, error, status = check(dir, base)
+        output, error, status = check(dir, base, "--config", ".jobcompat.yml")
         assert_equal 2, status.exitstatus
         assert_empty output
         assert_match(/\Aconfig_error: /, error)
@@ -315,7 +315,7 @@ class CheckCommandTest < Minitest::Test
     with_repository do |dir|
       base = commit(dir, "app/export_job.rb" => worker)
       File.write(File.join(dir, ".jobcompat.yml"), "version: 2\n")
-      data, error, code = json_check(dir, base)
+      data, error, code = json_check(dir, base, "--config", ".jobcompat.yml")
       assert_equal 2, code
       assert_empty error
       assert_equal "config_error", data["diagnostics"][0]["category"]
@@ -340,7 +340,7 @@ class CheckCommandTest < Minitest::Test
     end
   end
 
-  def test_unexpected_internal_error_is_sanitized_in_json_and_detailed_on_stderr
+  def test_unexpected_internal_error_is_sanitized_with_fixed_text_on_both_streams
     stdout = StringIO.new
     stderr = StringIO.new
     singleton = Jobcompat::GitRepository.singleton_class
@@ -354,7 +354,7 @@ class CheckCommandTest < Minitest::Test
     data = JSON.parse(stdout.string)
     assert_equal "internal_error", data["diagnostics"][0]["category"]
     refute_includes stdout.string, "sensitive crash detail"
-    assert_includes stderr.string, "sensitive crash detail"
+    assert_empty stderr.string
     refute_includes stderr.string, "test/integration"
   end
 

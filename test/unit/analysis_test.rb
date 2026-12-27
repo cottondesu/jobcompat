@@ -41,10 +41,9 @@ class AnalysisTest < Minitest::Test
     }.each do |signature, expected|
       analysis, = analyze("class ExportJob; include Sidekiq::Job; def perform(#{signature}); end; end")
       fragment = analysis.fragments.first
-      node = fragment.performs.first.first
-      params = node.parameters
-      actual = [params ? params.requireds.length + params.posts.length : 0,
-                params && (params.rest || params.keyword_rest.is_a?(Prism::ForwardingParameterNode)) ? nil : (params ? params.requireds.length + params.posts.length + params.optionals.length : 0)]
+      perform = fragment.performs.first
+      assert_kind_of Jobcompat::Perform, perform
+      actual = [perform.required, perform.rest ? nil : perform.required + perform.optional]
       assert_equal expected, actual, signature
     end
   end

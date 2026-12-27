@@ -39,7 +39,7 @@ jobcompat check --base v0.1.0 --head HEAD --format json
 jobcompat check --base origin/main --explain
 ```
 
-Both refs resolve to commits. Staged and uncommitted changes are ignored. The command never checks out another revision or changes the working tree.
+Both refs resolve to commits. Staged and uncommitted changes are ignored. The command never checks out another revision or changes the working tree. The compatibility policy (`.jobcompat.yml`) is read from the resolved base commit, never from the working tree.
 
 `--explain` appends an `Explanation` section—evidence, decision, and boundary—to each remaining finding in text output. It shows why a rule fired from the static evidence jobcompat already collected: it runs no additional compatibility checks, cannot be combined with `--format json` (exit 2 config error), reports only static source evidence, and never turns an `unknown` result into a safety claim.
 
@@ -91,7 +91,7 @@ One JC001 can cover both `base_to_head` and `head_to_head`; the same mismatch is
 
 ## Configuration and targeted suppression
 
-Create `.jobcompat.yml` at the Git root when defaults are insufficient:
+Commit `.jobcompat.yml` at the Git root of the base branch when the built-in defaults are insufficient. The default policy is read from the resolved base commit only; untracked, staged, or uncommitted edits in the working tree (and files that exist only in the head revision) are never used as a policy source:
 
 ```yaml
 version: 1
@@ -114,11 +114,11 @@ ignore:
     reason: "Enqueue starts after deployment completes"
 ```
 
-Each configured `include` or `exclude` list **replaces** its default list, so copy the defaults you still want. `--config PATH` selects another YAML file; a relative path is resolved from the invocation directory. Unknown keys and unsafe YAML aliases fail with exit 2. An ignore entry must have an exact rule, canonical worker name, and non-blank reason. `ignore[].worker` uses the same canonical Ruby constant-name rules as exact Client String worker targets, including valid Unicode identifiers; matching is exact and not Unicode-normalized. Matched suppressions appear in text and JSON audit output.
+Each configured `include` or `exclude` list **replaces** its default list, so copy the defaults you still want. `--config PATH` selects another YAML file; a relative path is resolved from the invocation directory. Unknown keys and unsafe YAML aliases fail with exit 2. An ignore entry must have an exact rule, canonical worker name, and non-blank reason. `ignore[].worker` uses the same canonical Ruby constant-name rules as exact Client String worker targets, including valid Unicode identifiers; matching is exact and not Unicode-normalized. Matched suppressions appear in text and JSON audit output. When the base commit has no `.jobcompat.yml`, the built-in defaults apply and `configuration.path` is null; otherwise it is `git:<base sha>:.jobcompat.yml`. Use `--config PATH` to apply a local or uncommitted policy instead: the file must be a regular file (a symlink at the final path, directory, or FIFO is rejected), is limited to 1 MiB, and is never combined with `--gate`. Configuration diagnostics use fixed text: unknown keys are reported by count only, and YAML, tag, alias, encoding, and OS errors never echo file content.
 
 ## CI usage
 
-Run `jobcompat check --base origin/main --format json` after fetching the comparison ref in CI. Exit 0 means no unsuppressed compatibility errors (warnings may exist), exit 1 means one or more errors, and exit 2 means the analysis could not complete because of CLI, config, Git, parse, or tool failure. A warning never becomes a pass claim for the affected evidence.
+Run `jobcompat check --base "$BASE_SHA" --head "$HEAD_SHA" --format json` in CI with the full commit SHAs of both revisions; a branch name or the default `HEAD` is a mutable ref and may name a tree other than the one under review. Exit 0 means no unsuppressed compatibility errors (warnings may exist), exit 1 means one or more errors, and exit 2 means the analysis could not complete because of CLI, config, Git, parse, or tool failure. A warning never becomes a pass claim for the affected evidence. For a protected gate run `jobcompat check --gate --base "$TRUSTED_BASE_SHA" --head "$PR_HEAD_SHA" --format json`: the policy comes only from that base commit, the text output carries one `Policy:` provenance line, and the legacy presence budget ends with exit 2 instead of a warning. That job's workflow definition, flags, jobcompat gem (pinned version and checksum from RubyGems or an immutable runner image), Ruby runtime, and dependencies come only from a protected branch or ruleset-required workflow; the pull request contributes Git objects only, its head commit fetched into a job-owned clone without executing its Gemfile, Bundler configuration, scripts, local actions, hooks, tests, or submodules. The job runs with read-only repository permission, without secrets or write tokens, and with caches disabled or restored only from the protected base branch. As an operator CI requirement (the `jobcompat` CLI reads local Git objects offline and does not scrub credentials from its caller's environment), do not persist read credentials used to fetch Git objects beyond acquisition (for example, set `persist-credentials: false`), do not pass or inherit fetch credentials into the analysis process, clear or isolate any Git credential helper, token environment variable, or authenticated Git configuration/remote header according to your fetch method—separating object acquisition from the `jobcompat` execution step or environment where needed—and expose no unnecessary permissions or secrets where `jobcompat` runs. Configure branch protection or repository rulesets to bind the required check to its expected trusted source (such as the protected workflow or a dedicated trusted GitHub App whose reporting credential is isolated from analysis), rather than matching an unbound job name alone. Analysis is bounded by fixed resource limits; exceeding one is reported as `resource_limit` with exit 2 and no partial results. See `docs/spec-v0.3.2.md` for the contract.
 
 ## Supported Sidekiq patterns
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.2 (Unreleased)
+
+- Security: the default compatibility policy is now read only from the resolved base commit (`.jobcompat.yml` at its root; built-in defaults when absent), never from the working tree, index, or head revision; a new `--gate` flag makes the protected-CI contract explicit (policy from the base commit only, one `Policy:` provenance line in text output, legacy presence budget ends with exit 2) and cannot be combined with `--config`. (SEC-01)
+- Security: analysis is bounded by fixed resource limits for Git tree, blob, and transport I/O, configuration, parser traversal, retained facts, presence verification, alias resolution, derived data, diagnostics, and report output; exceeding a limit is reported as `resource_limit` with exit 2 and no partial results. (SEC-02, SEC-03)
+- Compatibility: stricter accounting for analysis work and derived data can make large comparisons reach the existing resource limits sooner, particularly when they contain repeated constant definitions, many unresolved producer calls, or workers with many declarations. Analysis stops with `resource_limit` (exit 2) and emits no partial completed report.
+- Security: alias chains are limited to 64 elements and 100,000 chain elements per snapshot pair; longer chains fail with exit 2 instead of producing quadratic work and output.
+- Security: `--config PATH` opens the file without following a final symlink (`O_NOFOLLOW`), requires a regular file, caps it at 1 MiB, and rejects directories and FIFOs; configuration diagnostics use fixed text and never echo key names, values, or file content. (SEC-04)
+- Security: a `SystemStackError` during analysis is reported as `internal_error` with exit 2 and fixed text on both streams; syntax diagnostics are capped at 1,000 details plus one notification.
+- Compatibility: `configuration.path` is `git:<base sha>:.jobcompat.yml` for a base-commit policy (null for built-in defaults); a worktree `.jobcompat.yml` is no longer read — use `--config PATH`; the new `resource_limit` diagnostic category is added under JSON schema 3; the duplicate-ignore message is now `ignore[i] duplicates ignore[j]` and unknown keys are reported by count only. If policy loading or validation fails after the base ref resolves, the failed JSON report includes the resolved base SHA. JSON schema 3, configuration schema 1, JC001–JC007, and text `--explain` remain supported.
+- Documentation: see `docs/spec-v0.3.2.md` for the security contract, limits, and migration notes.
+- Security: keep failure reports bounded and preserve exit status 2 when output limits are reached. Oversized reference labels may be replaced with an omission marker in fallback JSON reports, while resolved commit SHAs are preserved.
+- Security: preserve typed errors and exit status 2 when non-UTF-8 locale data or undecodable reference labels appear in diagnostic output. Undecodable bytes are escaped for display without changing Git reference identity.
+
 ## 0.3.1 - 2026-11-07
 
 - Add optional `--explain` text output showing the evidence, decision, and boundary behind each surviving JC001–JC007 finding, including alias provenance for serialized identities.
