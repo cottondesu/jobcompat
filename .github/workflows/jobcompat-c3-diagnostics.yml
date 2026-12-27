@@ -1,0 +1,77 @@
+# Diagnosis-only workflow for the C3 hosted CI failure investigation (C3-R1).
+#
+# Scope (approved by the Owner in C3-R1):
+#   - Runs ONLY on pushes to the diagnosis ref `diag/jobcompat-v032-c3`.
+#   - Checks out the fixed, approved candidate commit (not the diag ref) and
+#     verifies its identity before running anything.
+#   - Diagnostic assets are taken from a second, read-only checkout of the
+#     pushed diag ref. They are never mixed into the candidate files.
+#   - Read-only repository permission, no secrets, no release operation.
+#   - It never runs on main, on the release branch, on tags or on pull requests.
+#
+# The job prints counts, exit codes and versions only. Payload data is never
+# written to the Actions log.
+name: jobcompat C3 hosted diagnostics
+
+on:
+  push:
+    branches:
+      - diag/jobcompat-v032-c3
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SHA: 48c00f3804b6b7e54def31ad6620cddc6211dc4d
+  CANDIDATE_TREE: 0e48039b4c106b783f615d3fd4ae412a0b230032
+
+jobs:
+  diagnose:
+    name: hosted diagnosis (ruby 3.4)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the fixed candidate commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+
+      - name: Verify the candidate identity
+        run: |
+          head="$(git rev-parse HEAD)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          tracked="$(git ls-files | wc -l | tr -d ' ')"
+          echo "HEAD=$head tree=$tree tracked=$tracked"
+          [ "$head" = "$CANDIDATE_SHA" ]
+          [ "$tree" = "$CANDIDATE_TREE" ]
+          [ "$tracked" = "80" ]
+          echo "tracked file modes:"
+          git ls-files -s | awk '{print $1}' | sort | uniq -c
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+
+      - name: Check out the diagnostic assets (diag ref)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          path: diag-assets
+          persist-credentials: false
+
+      - name: Run the diagnosis probes
+        run: sh diag-assets/ci-diag/diagnose/c3_diagnose.sh
+
+      # Preliminary harness smoke on the old candidate only. It must not be
+      # read as a formal 27-condition PASS.
+      - name: Resource harness smoke (preliminary; not a formal 27 PASS)
+        run: |
+          mkdir -p "$RUNNER_TEMP/resource"
+          log="$RUNNER_TEMP/resource/resource-linux.log"
+          sh diag-assets/ci-diag/resource/resource_linux.sh "$log" "$GITHUB_WORKSPACE"
+          code=$?
+          cat "$log"
+          echo "RESOURCE_SMOKE_EXIT=$code (0 all conditions met, 1 condition failure, 2 harness error)"
+          [ "$code" -ne 2 ]

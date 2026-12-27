@@ -1,0 +1,88 @@
+# Formal verification frame for the Linux resource 27 conditions
+# (prepared in C3-R1).
+#
+# Scope:
+#   - Runs ONLY on pushes to the dedicated verification ref
+#     `verify/jobcompat-v032-resource`.
+#   - The candidate is identified by `ci-diag/resource/candidate.txt` of the
+#     pushed verification ref (commit and tree). The runner refuses to measure
+#     unless the candidate checkout matches that identity exactly.
+#   - Measurement code lives in the verification ref and is kept separate from
+#     the candidate files (second checkout).
+#   - Read-only repository permission, no secrets, no external transmission,
+#     no release operation. It never runs on main, on the release branch, on
+#     tags or on pull requests.
+#
+# A run of this workflow is a formal 27-condition verification only when the
+# Owner has approved it for the pinned candidate.
+name: jobcompat Linux resource 27 (formal frame)
+
+on:
+  push:
+    branches:
+      - verify/jobcompat-v032-resource
+
+permissions:
+  contents: read
+
+jobs:
+  resource:
+    name: resource 27 (ruby ${{ matrix.ruby }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["3.3", "3.4", "4.0"]
+    steps:
+      # The verification ref is checked out first and stays at the workspace
+      # root: it carries the runner, the measurement helper and candidate.txt.
+      - name: Check out the verification assets
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Read the candidate identity
+        id: candidate
+        run: |
+          sha="$(sed -n 's/^candidate_commit=//p' ci-diag/resource/candidate.txt)"
+          tree="$(sed -n 's/^candidate_tree=//p' ci-diag/resource/candidate.txt)"
+          [ -n "$sha" ] && [ -n "$tree" ]
+          echo "candidate sha=$sha tree=$tree"
+          {
+            echo "sha=$sha"
+            echo "tree=$tree"
+          } >> "$GITHUB_OUTPUT"
+
+      # The candidate is a second checkout below the workspace root, so the
+      # verification assets are never part of the measured source tree.
+      - name: Check out the candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ steps.candidate.outputs.sha }}
+          path: candidate
+          persist-credentials: false
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b # v1.321.0
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          working-directory: candidate
+          bundler-cache: true
+
+      - name: Resource 27
+        env:
+          JC_REQUIRE_IDENTITY: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/resource"
+          log="$RUNNER_TEMP/resource/resource-ruby-${{ matrix.ruby }}.log"
+          sh ci-diag/resource/resource_linux.sh "$log" "$GITHUB_WORKSPACE/candidate"
+          code=$?
+          cat "$log"
+          {
+            echo "## Linux resource 27 — ruby ${{ matrix.ruby }}"
+            echo
+            echo '```text'
+            cat "$log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"

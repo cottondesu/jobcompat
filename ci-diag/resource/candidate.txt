@@ -1,0 +1,7 @@
+# C3-R1 validation assets -- candidate under test (identity A: the approved C2-R8 final candidate,
+# committed in C3 as 48c00f38...). Read by resource_linux.sh (identity check) and by the
+# jobcompat-linux-resource workflow (checkout ref). Not part of the release candidate.
+candidate_commit=48c00f3804b6b7e54def31ad6620cddc6211dc4d
+candidate_tree=0e48039b4c106b783f615d3fd4ae412a0b230032
+candidate_manifest_sha256=62ce73787df4d1f0048ddaf36f5f8b70618ffb94c9cbe7b98b7435432acdb85d
+candidate_base=b308f94b07e1d9439c471a045dbc4465888873c7
