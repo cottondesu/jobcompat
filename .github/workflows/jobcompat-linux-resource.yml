@@ -75,8 +75,10 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/resource"
           log="$RUNNER_TEMP/resource/resource-ruby-${{ matrix.ruby }}.log"
-          sh ci-diag/resource/resource_linux.sh "$log" "$GITHUB_WORKSPACE/candidate"
-          code=$?
+          # The step shell runs with `bash -e`: capture the runner's exit status
+          # explicitly so that the report is always printed, even on a harness error.
+          code=0
+          sh ci-diag/resource/resource_linux.sh "$log" "$GITHUB_WORKSPACE/candidate" || code=$?
           cat "$log"
           {
             echo "## Linux resource 27 — ruby ${{ matrix.ruby }}"

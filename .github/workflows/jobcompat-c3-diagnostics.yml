@@ -70,8 +70,10 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/resource"
           log="$RUNNER_TEMP/resource/resource-linux.log"
-          sh diag-assets/ci-diag/resource/resource_linux.sh "$log" "$GITHUB_WORKSPACE"
-          code=$?
+          # The step shell runs with `bash -e`: capture the runner's exit status
+          # explicitly so that the report is always printed, even on a harness error.
+          code=0
+          sh diag-assets/ci-diag/resource/resource_linux.sh "$log" "$GITHUB_WORKSPACE" || code=$?
           cat "$log"
           echo "RESOURCE_SMOKE_EXIT=$code (0 all conditions met, 1 condition failure, 2 harness error)"
           [ "$code" -ne 2 ]

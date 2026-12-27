@@ -85,6 +85,7 @@ echo "environment: $(uname -rms) | $(. /etc/os-release 2>/dev/null && echo "${PR
 echo "measurement: measure_linux.rb (peak of the summed RSS of the command's process group, sampled from /proc every 0.01 s; bytes; MiB = bytes / 1048576; real = monotonic wall seconds until the command exits)"
 echo "limits: exit == expected | real_seconds <= $LIMIT_SECONDS | peak_group_rss_bytes < $LIMIT_RSS_BYTES (1 GiB) | no signal termination | no leftover child process"
 echo "sample: jobcompat lib ($(ls "$WT"/lib/jobcompat/*.rb | wc -l | tr -d ' ') files, $(cat "$WT"/lib/jobcompat/*.rb "$WT/lib/jobcompat.rb" 2>/dev/null | wc -c | tr -d ' ') bytes per revision)"
+echo "tools: ruby=$(command -v ruby) $(ruby -e 'print RUBY_VERSION') | bundle=$(command -v bundle) | BUNDLE_GEMFILE=$BUNDLE_GEMFILE BUNDLE_APP_CONFIG=${BUNDLE_APP_CONFIG:-unset} BUNDLE_PATH=${BUNDLE_PATH:-unset} BUNDLE_FROZEN=${BUNDLE_FROZEN:-unset} BUNDLE_DEPLOYMENT=${BUNDLE_DEPLOYMENT:-unset}"
 
 # Harness preflight: the measured command must be able to start from a directory outside the
 # work tree. Otherwise no fixture can be measured (a bundler start failure would otherwise be
@@ -93,7 +94,10 @@ if ( cd "$TMP" && bundle exec ruby -e 'exit 0' ) > "$TMP/preflight.log" 2>&1; th
   echo "harness preflight: OK (bundle exec ruby starts from a directory outside the work tree; BUNDLE_PATH=${BUNDLE_PATH:-unset} BUNDLE_APP_CONFIG=${BUNDLE_APP_CONFIG:-unset})"
 else
   echo "harness preflight: FAILED (bundle exec ruby does not start from a directory outside the work tree)"
-  sed -n '1,12p' "$TMP/preflight.log"
+  echo "  preflight output (head):"
+  sed -n '1,20p' "$TMP/preflight.log" | sed 's/^/    /'
+  echo "  preflight diagnostics: cwd=$TMP | ruby=$(command -v ruby) | bundle=$(command -v bundle) | $(bundle -v 2>&1 | tr '\n' ' ')"
+  echo "  bundle config get path (from the work tree): $(cd "$WT" && bundle config get path 2>&1 | tr '\n' ' ')"
   echo "SUMMARY conditions=27 pass=0 fail=0 harness_errors=27 identity=$IDENTITY"
   echo "RESOURCE_EXIT=2"
   exit 2
@@ -121,21 +125,26 @@ COND_FAIL=0
 measure() {
   n="$1" name="$2" expected_exit="$3" fmt="$4" dir="$5" base="$6"
   shift 6
-  res="$TMP/res.$n.json" out="$TMP/out.$n.txt" err="$TMP/err.$n.txt" tf="$TMP/time.$n.txt"
+  res="$TMP/res.$n.json" out="$TMP/out.$n.txt" err="$TMP/err.$n.txt" merr="$TMP/merr.$n.txt"
+  # The helper's own stderr is kept apart from the measured command's stderr and is only
+  # shown (head) when a harness error is recorded for this fixture.
   if [ "$fmt" = json ]; then
-    ( cd "$dir" && ruby "$MEASURE" --out "$out" --err "$err" --json "$res" --time-summary "$tf" -- bundle exec ruby -I"$WT/lib" "$WT/exe/jobcompat" check --base "$base" --format json "$@" )
+    ( cd "$dir" && ruby "$MEASURE" --out "$out" --err "$err" --json "$res" -- bundle exec ruby -I"$WT/lib" "$WT/exe/jobcompat" check --base "$base" --format json "$@" ) 2> "$merr"
   else
-    ( cd "$dir" && ruby "$MEASURE" --out "$out" --err "$err" --json "$res" --time-summary "$tf" -- bundle exec ruby -I"$WT/lib" "$WT/exe/jobcompat" check --base "$base" "$@" )
+    ( cd "$dir" && ruby "$MEASURE" --out "$out" --err "$err" --json "$res" -- bundle exec ruby -I"$WT/lib" "$WT/exe/jobcompat" check --base "$base" "$@" ) 2> "$merr"
   fi
   measure_status=$?
   fields=""
   if [ -s "$res" ]; then
-    fields=$(ruby -rjson -e 'j = JSON.parse(File.read(ARGV[0])); %w[exitstatus termsig wall_seconds peak_group_rss_bytes leader_peak_rss_bytes max_group_processes samples leftover_after_tail leftover_max_during_tail leftover_killed time_v_max_rss_kb].each { |k| v = j[k]; v = "null" if v.nil?; puts "#{k}=#{v}" }' "$res" 2>/dev/null)
+    fields=$(ruby -rjson -e 'j = JSON.parse(File.read(ARGV[0])); %w[exitstatus termsig wall_seconds peak_group_rss_bytes leader_peak_rss_bytes max_group_processes samples leftover_after_tail leftover_max_during_tail leftover_killed].each { |k| v = j[k]; v = "null" if v.nil?; puts "#{k}=#{v}" }' "$res" 2>/dev/null)
   fi
   if [ -z "$fields" ]; then
     HARNESS=$((HARNESS + 1))
     COND_FAIL=$((COND_FAIL + 1))
     echo "MEASURE $n $name $fmt :: HARNESS_ERROR (measure_linux.rb exit=$measure_status, no result)"
+    echo "  measure helper stderr: $(head -n 3 "$merr" 2>/dev/null | tr '\n' '|')"
+    echo "  command stderr: $(head -n 3 "$err" 2>/dev/null | tr '\n' '|')"
+    echo "  result file: $(head -c 300 "$res" 2>/dev/null | tr '\n' ' ')"
     echo "CONDITION $n FAIL (harness error)"
     return 0
   fi
@@ -145,6 +154,7 @@ measure() {
     COND_FAIL=$((COND_FAIL + 1))
     echo "MEASURE $n $name $fmt :: exit=$exitstatus (expected=$expected_exit) :: HARNESS_ERROR (bundler failure on stderr, the measured command did not run)"
     echo "  stderr lines: $(head -n 2 "$err" | tr '\n' '|')"
+    echo "  measure helper stderr: $(head -n 3 "$merr" 2>/dev/null | tr '\n' '|')"
     echo "CONDITION $n FAIL (harness error)"
     return 0
   fi
@@ -155,7 +165,7 @@ measure() {
   code="$exitstatus"
   [ "$code" = null ] && code="signal$termsig"
   echo "MEASURE $n $name $fmt :: exit=$code (expected=$expected_exit) :: peak_rss_bytes=$rss :: peak_rss_mib=${rss_mib} :: real_seconds=$real :: stdout_bytes=$(wc -c < "$out" | tr -d ' ') :: stderr_bytes=$(wc -c < "$err" | tr -d ' ')"
-  echo "  linux: leader_peak_rss_bytes=$leader_peak_rss_bytes max_group_processes=$max_group_processes samples=$samples termsig=$termsig leftover_after_tail=$leftover_after_tail leftover_max_during_tail=$leftover_max_during_tail leftover_killed=$leftover_killed time_v_max_rss_kb=$time_v_max_rss_kb"
+  echo "  linux: leader_peak_rss_bytes=$leader_peak_rss_bytes max_group_processes=$max_group_processes samples=$samples termsig=$termsig leftover_after_tail=$leftover_after_tail leftover_max_during_tail=$leftover_max_during_tail leftover_killed=$leftover_killed"
   echo "  categories: $(grep -o '"category": "[a-z_]*"' "$out" | sort | uniq -c | sed 's/^ *//' | tr '\n' ';')"
   echo "  status/summary: $(grep -o '"status": "[a-z]*"\|"errors": [0-9]*\|"warnings": [0-9]*\|"suppressed": [0-9]*' "$out" | head -n 4 | tr '\n' ' ')"
   echo "  stderr lines: $(head -n 2 "$err" | tr '\n' '|')"

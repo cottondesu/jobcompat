@@ -16,16 +16,18 @@
 #   leftover_after_tail     processes still alive in the group --tail seconds
 #                           after the leader exited (killed afterwards and counted
 #                           in leftover_killed)
-#   time_v_max_rss_kb       optional cross-check from GNU /usr/bin/time -v
-#                           (single-process maximum RSS, not the group sum)
+#
+# GNU /usr/bin/time is deliberately not used: its "Maximum resident set size" is the
+# maximum RSS of a single waited-for process, not the contract's process-group sum,
+# and running it as the group leader could change the group membership.
 #
 # The sampled peak is a lower bound of the true peak (sampling interval --poll).
 # RSS sums count shared pages once per process, which is conservative. Nothing is
 # written except the files named on the command line; command output is not echoed.
 #
 # Usage:
-#   measure_linux.rb --out OUT --err ERR --json RES [--time-summary FILE]
-#                    [--poll SECONDS] [--tail SECONDS] -- COMMAND [ARGS...]
+#   measure_linux.rb --out OUT --err ERR --json RES [--poll SECONDS] [--tail SECONDS]
+#                    -- COMMAND [ARGS...]
 # Exit status: the leader's exit status, 128 + signal number when the leader was
 # killed by a signal, or 2 on a usage/harness error.
 
@@ -38,7 +40,7 @@ argv = ARGV.dup
 until argv.empty?
   arg = argv.shift
   case arg
-  when "--out", "--err", "--json", "--time-summary"
+  when "--out", "--err", "--json"
     options[arg.delete_prefix("--").tr("-", "_").to_sym] = argv.shift
   when "--poll", "--tail"
     options[arg.delete_prefix("--").to_sym] = Float(argv.shift)
@@ -51,7 +53,7 @@ until argv.empty?
   end
 end
 unless options[:out] && options[:err] && options[:json] && command && !command.empty?
-  warn "usage: measure_linux.rb --out OUT --err ERR --json RES [--time-summary FILE] [--poll S] [--tail S] -- COMMAND..."
+  warn "usage: measure_linux.rb --out OUT --err ERR --json RES [--poll S] [--tail S] -- COMMAND..."
   exit 2
 end
 
@@ -92,14 +94,7 @@ def os_pretty_name
   name || "unknown"
 end
 
-gnu_time = nil
-if options[:time_summary] && File.executable?("/usr/bin/time")
-  version = `/usr/bin/time --version 2>&1`
-  gnu_time = "/usr/bin/time" if $CHILD_STATUS.success? && version.include?("GNU time")
-end
-
 leader_command = command
-leader_command = [gnu_time, "-v", "-o", options[:time_summary], *command] if gnu_time
 
 abort "measure_linux.rb: /proc is not available" unless File.directory?(PROC)
 
@@ -159,14 +154,6 @@ if leftover.positive?
   end
 end
 
-time_max_rss_kb = nil
-time_elapsed = nil
-if gnu_time
-  report = read_file(options[:time_summary]).to_s
-  time_max_rss_kb = report[/Maximum resident set size \(kbytes\): (\d+)/, 1]&.to_i
-  time_elapsed = report[/Elapsed \(wall clock\) time \(h:mm:ss or m:ss\): ([\d:.]+)/, 1]
-end
-
 code = status[1].exitstatus || 128 + status[1].termsig.to_i
 result = {
   command: command,
@@ -185,8 +172,6 @@ result = {
   leftover_after_tail: leftover,
   leftover_max_during_tail: leftover_max,
   leftover_killed: killed,
-  time_v_max_rss_kb: time_max_rss_kb,
-  time_v_elapsed: time_elapsed,
   page_size: PAGE_SIZE,
   kernel: `uname -r`.strip,
   os: os_pretty_name,
