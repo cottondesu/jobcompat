@@ -7,6 +7,13 @@ require "timeout"
 class GitLimitsTest < Minitest::Test
   include TemporaryRepository
 
+  # Fault payloads are generated in Ruby and read from files because `printf` field
+  # widths are not portable: uutils coreutils 0.10.0 (Ubuntu 26.04 hosted runner) rejects
+  # `%1048577s` ("formatting width too large") and aborts for widths 65536..524288, so a
+  # printf-based shim injects no fault at all on that platform.
+  STDERR_OVERFLOW_BYTES = 1_048_577
+  STDOUT_FLOOD_BYTES = 2_097_152
+
   def setup
     @real_git = ENV["PATH"].split(File::PATH_SEPARATOR).map { |dir| File.join(dir, "git") }.find { |path| File.executable?(path) }
   end
@@ -128,15 +135,17 @@ class GitLimitsTest < Minitest::Test
   def with_shim(mode, cat_mode: nil)
     Dir.mktmpdir do |shim|
       pid = File.join(shim, "pid")
+      stderr_pad = File.join(shim, "stderr.pad")
+      File.binwrite(stderr_pad, " " * STDERR_OVERFLOW_BYTES) if %w[stderr stderr-end].include?(mode)
       File.write(File.join(shim, "git"), <<~SH)
         #!/bin/sh
         echo $$ > "#{pid}"
         case "#{mode}:$1" in
           stdout:*) /usr/bin/printf '%20000s' '' | tr ' ' 'x'; exit 0 ;;
           fail:*) exit 1 ;;
-          stderr:cat-file) /usr/bin/printf '%1048577s' '' >&2; exec "#{@real_git}" "$@" ;;
+          stderr:cat-file) /bin/cat "#{stderr_pad}" >&2; exec "#{@real_git}" "$@" ;;
           catfile:cat-file) exec /bin/sh "#{shim}/cat_file.sh" "$@" ;;
-          stderr-end:*) /bin/pwd -P; exec 1>&-; /bin/sleep 0.3; /usr/bin/printf '%1048577s' '' >&2; exit 0 ;;
+          stderr-end:*) /bin/pwd -P; exec 1>&-; /bin/sleep 0.3; /bin/cat "#{stderr_pad}" >&2; exit 0 ;;
           slow-exit:*) /bin/pwd -P; exec 1>&-; exec /bin/sleep 30 ;;
           sizeless:ls-tree) /usr/bin/printf '100644 blob 0000000000000000000000000000000000000000 -\\tapp/a.rb\\0' ;;
           policy-sizeless:ls-tree) /usr/bin/printf '100644 blob 0000000000000000000000000000000000000000 -\\t.jobcompat.yml\\0' ;;
@@ -441,7 +450,9 @@ class GitLimitsTest < Minitest::Test
       gate = File.join(shim, "gate.fifo")
       File.mkfifo(ready)
       File.mkfifo(gate)
-      payload_cmd = overflow ? "/usr/bin/printf '%1048577s' '' >&2" : ":"
+      stderr_pad = File.join(shim, "stderr.pad")
+      File.binwrite(stderr_pad, " " * STDERR_OVERFLOW_BYTES) if overflow
+      payload_cmd = overflow ? "/bin/cat \"#{stderr_pad}\" >&2" : ":"
       File.write(File.join(shim, "git"), <<~SH)
         #!/bin/sh
         echo $$ > "#{pid_file}"
@@ -688,23 +699,27 @@ class GitLimitsTest < Minitest::Test
 
       # 4. Large trailing stdout flood (pipe backpressure) fails after bounded 1-byte
       #    probe without unbounded read or deadlock, and cleanup reaps child.
-      flood_batch = <<~SH
-        if [ "$1" = "cat-file" ] && [ "$2" = "--batch" ]; then
-          read -r oid
-          size=$("#{@real_git}" cat-file -s "$oid")
-          printf '%s blob %s\\n' "$oid" "$size"
-          "#{@real_git}" cat-file blob "$oid"
-          printf '\\n'
-          /usr/bin/printf '%2097152s' '' | tr ' ' 'Z'
-          exit 0
-        fi
-        exec "#{@real_git}" "$@"
-      SH
-      with_custom_git_shim(flood_batch) do |pid_file, _shim|
-        with_clean_child(pid_file) do
-          error = assert_raises(Jobcompat::Error) { Timeout.timeout(5) { repository(dir, git_io_seconds: 2).read_blobs([rb_entries.first]) } }
-          assert_equal "git_error", error.category
-          assert_equal "Invalid Git blob response.", error.message
+      Dir.mktmpdir do |flood_dir|
+        flood = File.join(flood_dir, "flood.txt")
+        File.binwrite(flood, "Z" * STDOUT_FLOOD_BYTES)
+        flood_batch = <<~SH
+          if [ "$1" = "cat-file" ] && [ "$2" = "--batch" ]; then
+            read -r oid
+            size=$("#{@real_git}" cat-file -s "$oid")
+            printf '%s blob %s\\n' "$oid" "$size"
+            "#{@real_git}" cat-file blob "$oid"
+            printf '\\n'
+            /bin/cat "#{flood}"
+            exit 0
+          fi
+          exec "#{@real_git}" "$@"
+        SH
+        with_custom_git_shim(flood_batch) do |pid_file, _shim|
+          with_clean_child(pid_file) do
+            error = assert_raises(Jobcompat::Error) { Timeout.timeout(5) { repository(dir, git_io_seconds: 2).read_blobs([rb_entries.first]) } }
+            assert_equal "git_error", error.category
+            assert_equal "Invalid Git blob response.", error.message
+          end
         end
       end
 
@@ -757,6 +772,8 @@ class GitLimitsTest < Minitest::Test
         helper_pid_file = File.join(sync_dir, "helper.pid")
         File.mkfifo(ready)
         File.mkfifo(gate)
+        stderr_pad = File.join(sync_dir, "stderr.pad")
+        File.binwrite(stderr_pad, " " * STDERR_OVERFLOW_BYTES)
         batch_stderr_overflow = <<~SH
           if [ "$1" = "cat-file" ] && [ "$2" = "--batch" ]; then
             read -r oid
@@ -769,7 +786,7 @@ class GitLimitsTest < Minitest::Test
               echo $$ > "#{helper_pid_file}"
               printf 'ready\\n' > "#{ready}"
               read -r _ < "#{gate}"
-              /usr/bin/printf '%1048577s' '' >&2
+              /bin/cat "#{stderr_pad}" >&2
             ) &
             exit 0
           fi
