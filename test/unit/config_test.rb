@@ -1,8 +1,10 @@
 require_relative "../test_helper"
+require_relative "../support/temporary_repository"
 
 class ConfigTest < Minitest::Test
+  include TemporaryRepository
   def test_defaults_and_globs
-    config = Jobcompat::Config.load(root: Dir.mktmpdir)
+    config = Jobcompat::Config.defaults
     assert config.scan?("foo.rb")
     assert config.scan?("app/jobs/export_job.rb")
     refute config.scan?("test/foo.rb")
@@ -70,7 +72,7 @@ class ConfigTest < Minitest::Test
       Jobcompat::Config.validate(ignore_config(["JC003", decomposed, "one"], ["JC003", decomposed.dup, "two"]), ".jobcompat.yml")
     end
     assert_equal "config_error", error.category
-    assert_match(/\Aduplicate ignore for JC003 /, error.message)
+    assert_equal "ignore[1] duplicates ignore[0]", error.message
     config = Jobcompat::Config.validate(ignore_config(["JC003", decomposed, "one"], ["JC003", "\u00C1Job", "two"]), ".jobcompat.yml")
     assert_equal [decomposed, "\u00C1Job"], config.ignore.map { |item| item["worker"] }
   end
@@ -93,27 +95,52 @@ class ConfigTest < Minitest::Test
     assert_equal ["Admin::#{decomposed}"], matched.map { |item| item[:worker] }
   end
 
-  def test_default_config_path_is_a_directory
-    Dir.mktmpdir do |root|
-      FileUtils.mkdir_p(File.join(root, ".jobcompat.yml"))
-      error = assert_raises(Jobcompat::Error) { Jobcompat::Config.load(root: root) }
+  def test_suppression_audit_aggregates_findings_per_rule_and_worker
+    config = Jobcompat::Config.validate(ignore_config(["JC003", "ExportJob"], ["JC005", "ImportJob"]), ".jobcompat.yml")
+    findings = [
+      {rule_id: "JC003", worker: "ExportJob", n: 1},
+      {rule_id: "JC003", worker: "ExportJob", n: 2},
+      {rule_id: "JC005", worker: "ImportJob"},
+      {rule_id: "JC005", worker: "OtherJob"}
+    ]
+    remaining, matched = config.suppressions(findings)
+    assert_equal [findings.last], remaining
+    assert_equal [
+      {rule_id: "JC003", worker: "ExportJob", reason: "intentional migration", finding_count: 2},
+      {rule_id: "JC005", worker: "ImportJob", reason: "intentional migration", finding_count: 1}
+    ], matched
+
+    same_target = [{rule_id: "JC003", worker: "ExportJob"}, {rule_id: "JC003", worker: "ExportJob"}]
+    _, single = config.suppressions(same_target)
+    assert_equal [2], single.map { |record| record[:finding_count] }
+    assert_equal 1, single.length
+  end
+
+  def test_base_commit_config_path_is_a_directory
+    with_repository do |dir|
+      base = commit(dir, ".jobcompat.yml/nested.yml" => "version: 1\n")
+      repository = Jobcompat::GitRepository.new(dir)
+      error = assert_raises(Jobcompat::Error) { Jobcompat::Config.load(repository: repository, base_sha: base) }
       assert_equal "config_error", error.category
+      assert_equal "Base commit configuration is not a regular file: .jobcompat.yml", error.message
     end
   end
 
   def test_config_rejects_unsafe_yaml_and_accepts_empty_exclusions
-    Dir.mktmpdir do |root|
-      path = File.join(root, ".jobcompat.yml")
+    with_repository do |dir|
+      base = commit(dir, "app/other.rb" => "# fixture\n")
+      repository = Jobcompat::GitRepository.new(dir)
+      path = File.join(dir, ".jobcompat.yml")
       ["", "---\n- version: 1\n", "version: 1\nignore: &entry []\nscan: *entry\n",
        "version: 1\nignore: !ruby/object:Object {}\n", "version: [\n",
        "version: 1\nignore:\n  - rule: JC003\n    worker: A\xFFJob\n    reason: x\n".b,
        "version: 1\nignore:\n  - rule: JC003\n    worker: !!binary wUpvYg==\n    reason: x\n"].each do |source|
-        File.write(path, source)
-        error = assert_raises(Jobcompat::Error) { Jobcompat::Config.load(root: root) }
+        File.binwrite(path, source)
+        error = assert_raises(Jobcompat::Error) { Jobcompat::Config.load(repository: repository, base_sha: base, explicit: path, invocation_dir: dir) }
         assert_equal "config_error", error.category
       end
       File.write(path, "version: 1\nscan:\n  include: ['app/**/*.rb']\n  exclude: []\n")
-      config = Jobcompat::Config.load(root: root)
+      config = Jobcompat::Config.load(repository: repository, base_sha: base, explicit: path, invocation_dir: dir)
       assert config.scan?("app/vendor/job.rb")
       refute config.scan?("test/job.rb")
     end

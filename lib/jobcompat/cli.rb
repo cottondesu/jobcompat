@@ -1,4 +1,5 @@
 require "optparse"
+require_relative "limits"
 
 module Jobcompat
   class CLI
@@ -9,57 +10,65 @@ module Jobcompat
     def initialize(args, stdout, stderr, directory)
       @args, @stdout, @stderr, @directory = args.dup, stdout, stderr, directory
       @base, @head, @format, @config_path = nil, "HEAD", "text", nil
-      @explain = false
+      @explain = @gate = false
       @base_sha = @head_sha = @loaded_config = nil
     end
 
     def run
       return help if @args.empty? || %w[-h --help].include?(@args.first)
       return version if @args == ["--version"]
-      raise Error.new("Unknown command: #{@args.first}", category: "config_error") unless @args.shift == "check"
+      raise Error.config("Unknown command: #{@args.first}") unless @args.shift == "check"
       parser = OptionParser.new do |options|
         options.banner = "Usage: jobcompat check --base REF [options]"
         options.on("--base REF", "Base commit-ish (required)") { |value| @base = value }
         options.on("--head REF", "Head commit-ish (default HEAD)") { |value| @head = value }
         options.on("--format FORMAT", "text or json") { |value| @format = value }
         options.on("--config PATH", "Config YAML path") { |value| @config_path = value }
+        options.on("--gate", "Protected gate: take the policy from the base commit only") { @gate = true }
         options.on("--explain", "Explain the evidence behind each finding (text only)") { @explain = true }
         options.on("-h", "--help", "Show help") { @stdout.puts(options); return 0 }
       end
       parser.parse!(@args)
-      raise Error.new("Unexpected arguments: #{@args.join(' ')}", category: "config_error") unless @args.empty?
-      raise Error.new("--base is required", category: "config_error") unless @base && !@base.empty?
-      raise Error.new("--format must be text or json", category: "config_error") unless %w[text json].include?(@format)
-      raise Error.new("--explain is supported only with --format text", category: "config_error") if @explain && @format != "text"
-      repository = GitRepository.new(@directory)
-      config = Config.load(root: repository.root, explicit: @config_path, invocation_dir: @directory)
-      @loaded_config = config.display_path
+      raise Error.config("Unexpected arguments: #{@args.join(' ')}") unless @args.empty?
+      raise Error.config("--base is required") unless @base && !@base.empty?
+      raise Error.config("--format must be text or json") unless %w[text json].include?(@format)
+      raise Error.config("--explain is supported only with --format text") if @explain && @format != "text"
+      raise Error.config("--gate cannot be combined with --config") if @gate && @config_path
+      budget = Budget.new
+      repository = GitRepository.new(@directory, budget:)
       @base_sha = repository.resolve(@base, "base")
+      config = Config.load(repository:, base_sha: @base_sha, explicit: @config_path, invocation_dir: @directory, budget:)
+      @loaded_config = config.display_path
+      policy = gate_policy(config)
       @head_sha = repository.resolve(@head, "head")
-      builder = SnapshotBuilder.new(repository, config)
+      builder = SnapshotBuilder.new(repository, config, budget:)
       snapshots = {}
       parse_diagnostics = []
+      parse_errors = []
       [["base", @base, @base_sha], ["head", @head, @head_sha]].each do |label, ref, sha|
         begin
           snapshots[label] = builder.build(label, ref, sha)
         rescue Error => error
           raise unless error.category == "parse_error"
-          parse_diagnostics.concat(error.diagnostics || [{category: error.category, message: error.message, location: error.location}])
+          details = error.diagnostics || [{category: error.category, message: error.message, location: error.location}]
+          details.pop if error.omitted_diagnostics.positive?
+          parse_diagnostics.concat(details)
+          parse_errors << error
         end
       end
-      unless parse_diagnostics.empty?
+      unless parse_errors.empty?
         parse_diagnostics.sort_by! do |item|
           location = item[:location] || {}
           [location.fetch(:revision, ""), location.fetch(:path, ""), location.fetch(:line, 0), location.fetch(:column, 0), item[:message]]
         end
-        raise Error.new(parse_diagnostics.first[:message], category: "parse_error", location: parse_diagnostics.first[:location], diagnostics: parse_diagnostics)
+        raise Error.syntax(parse_diagnostics, parse_errors)
       end
       base = snapshots.fetch("base")
       head = snapshots.fetch("head")
-      engine = Engine.new(base, head)
+      engine = Engine.new(base, head, budget:)
       requests = engine.presence_requests
-      head.check_presence(requests["head"], repository, config)
-      base.check_presence(requests["base"], repository, config)
+      head.check_presence(requests["head"], repository, config, budget:, gate: @gate)
+      base.check_presence(requests["base"], repository, config, budget:, gate: @gate)
       result = engine.evaluate(with_explanations: @explain)
       findings, suppressions = config.suppressions(result[:findings])
       summary = {
@@ -72,19 +81,18 @@ module Jobcompat
       }
       completed = envelope("completed", findings, suppressions, result[:workers], [], summary)
       output = if @format == "json"
-        Formatter.json(completed)
+        Formatter.json(completed, budget:)
       else
-        Formatter.text(completed, explanations: @explain ? result[:explanations] : nil)
+        Formatter.text(completed, explanations: @explain ? result[:explanations] : nil, policy: policy, budget:)
       end
       @stdout.write(output)
       summary[:errors].positive? ? 1 : 0
     rescue OptionParser::ParseError => error
-      failure(Error.new(error.message, category: "config_error"))
+      failure(Error.config(error.message))
     rescue Error => error
       failure(error)
-    rescue StandardError => error
-      @stderr.puts(Formatter.safe_line("#{error.class}: #{error.message}"))
-      failure(Error.new("Internal analysis error.", category: "internal_error"))
+    rescue StandardError
+      failure(Error.internal("Internal analysis error."))
     end
 
     private
@@ -99,18 +107,59 @@ module Jobcompat
       0
     end
 
+    def gate_policy(config)
+      return unless @gate
+      if config.display_path
+        "Policy: #{config.display_path}"
+      else
+        "Policy: built-in defaults (.jobcompat.yml absent at #{@base_sha})"
+      end
+    end
+
+    REFERENCE_LIMIT_BYTES = 256
+    REFERENCE_OMITTED = "[reference omitted: output limit]"
+    private_constant :REFERENCE_LIMIT_BYTES, :REFERENCE_OMITTED
+
     def failure(error)
       diagnostics = error.diagnostics || [{category: error.category, message: error.message, location: error.location}]
-      output = Formatter.public_send(@format == "json" ? :json : :text, envelope("failed", [], [], [], diagnostics, nil))
+      write_failure(diagnostics)
+    rescue Error => overflow
+      raise unless overflow.category == "resource_limit"
+
+      write_bounded_failure(overflow)
+    end
+
+    def write_failure(diagnostics)
+      envelope = envelope("failed", [], [], [], diagnostics, nil)
+      output = @format == "json" ? Formatter.json(envelope) : Formatter.text(envelope)
       (@format == "json" ? @stdout : @stderr).write(output)
       2
     end
 
-    def envelope(status, findings, suppressions, workers, diagnostics, summary)
+    def write_bounded_failure(overflow)
+      diagnostics = [{category: "resource_limit", message: overflow.message, location: overflow.location}]
+      envelope = envelope("failed", [], [], [], diagnostics, nil, bounded: true)
+      output = @format == "json" ? Formatter.json(envelope) : Formatter.text(envelope)
+      (@format == "json" ? @stdout : @stderr).write(output)
+      2
+    rescue Error => final
+      raise unless final.category == "resource_limit"
+
+      2
+    end
+
+    def envelope(status, findings, suppressions, workers, diagnostics, summary, bounded: false)
       {schema_version: 3, tool: {name: "jobcompat", version: VERSION}, status: status,
-       comparison: {deployment_model: "rolling", base: {ref: @base, sha: @base_sha}, head: {ref: @head, sha: @head_sha}},
-       configuration: {path: @loaded_config}, findings: findings, suppressions: suppressions, workers: workers,
-       diagnostics: diagnostics, summary: summary}
+       comparison: {deployment_model: "rolling", base: {ref: bounded_reference(@base, bounded), sha: @base_sha},
+                    head: {ref: bounded_reference(@head, bounded), sha: @head_sha}},
+       configuration: {path: bounded_reference(@loaded_config, bounded)}, findings: findings, suppressions: suppressions,
+       workers: workers, diagnostics: diagnostics, summary: summary}
+    end
+
+    def bounded_reference(value, bounded)
+      return value unless bounded && value && value.bytesize > REFERENCE_LIMIT_BYTES
+
+      REFERENCE_OMITTED
     end
   end
 end

@@ -82,11 +82,16 @@ class AliasResolutionTest < Minitest::Test
     end
   end
 
-  def test_long_chain_is_iterative_without_a_small_cap
-    source = direct_job + (0...1200).map { |i| "Alias#{i} = #{i == 1199 ? 'NewJob' : "Alias#{i + 1}"}\n" }.join
+  def test_long_chain_is_iterative_up_to_the_chain_limit
+    source = direct_job + (0...63).map { |i| "Alias#{i} = #{i == 62 ? 'NewJob' : "Alias#{i + 1}"}\n" }.join
     binding = source_snapshot(source).aliases.fetch("Alias0")
     assert binding.resolved?
-    assert_equal 1201, binding.chain.length
+    assert_equal 64, binding.chain.length
+
+    over = direct_job + (0...64).map { |i| "Over#{i} = #{i == 63 ? 'NewJob' : "Over#{i + 1}"}\n" }.join
+    error = assert_raises(Jobcompat::Error) { source_snapshot(over) }
+    assert_equal "resource_limit", error.category
+    assert_equal "Alias chain depth exceeds the limit of 64.", error.message
   end
 
   def test_binding_conflicts_do_not_choose_a_winner

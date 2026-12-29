@@ -186,7 +186,7 @@ class ProducerV02Test < Minitest::Test
         assert_equal [class_status, args_status], [actual_class_status, actual_args_status], source
         if args_status == :known
           if method == "push"
-            assert_equal 1, Jobcompat::Analyzer.unwrap_parentheses(args_node).elements.length, source
+            assert_equal 1, analysis.send(:unwrap_parentheses, args_node).elements.length, source
           else
             assert_equal [[1], false], analysis.send(:extract_bulk_arities, args_node), source
           end

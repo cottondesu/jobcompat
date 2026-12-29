@@ -29,7 +29,7 @@ class ExplainCommandTest < Minitest::Test
       assert_includes help, "Explain the evidence behind each finding (text only)"
       version, = Open3.capture3(RbConfig.ruby, "-I#{File.join(File.expand_path("../..", __dir__), "lib")}",
                                 File.join(File.expand_path("../..", __dir__), "exe/jobcompat"), "--version")
-      assert_equal "jobcompat 0.3.1\n", version
+      assert_equal "jobcompat #{Jobcompat::VERSION}\n", version
     end
   end
 
@@ -195,9 +195,8 @@ class ExplainCommandTest < Minitest::Test
           reason: "tracked elsewhere"
     YAML
     with_repository do |dir|
-      base = commit(dir, "app/export_job.rb" => worker)
-      commit(dir, "app/export_job.rb" => worker("id, format") + "ExportJob.perform_async(1)\n",
-             ".jobcompat.yml" => config)
+      base = commit(dir, "app/export_job.rb" => worker, ".jobcompat.yml" => config)
+      commit(dir, "app/export_job.rb" => worker("id, format") + "ExportJob.perform_async(1)\n")
       suppressed, error, status = check(dir, base, "--explain")
       assert_equal 0, status.exitstatus, error
       refute_includes suppressed, "Explanation:"
@@ -227,8 +226,8 @@ class ExplainCommandTest < Minitest::Test
         version: 2
       YAML
       File.binwrite(File.join(dir, ".jobcompat.yml"), bad_config)
-      invalid_config, = check(dir, base, "--explain")
-      expected_config, = check(dir, base)
+      invalid_config, = check(dir, base, "--explain", "--config", ".jobcompat.yml")
+      expected_config, = check(dir, base, "--config", ".jobcompat.yml")
       assert_equal expected_config, invalid_config
       refute_includes invalid_config, "Explanation:"
     end
